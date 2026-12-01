@@ -2,20 +2,23 @@
 //
 // Idea (own design): pump.fun bonding curves run up, then retrace sharply
 // while buyers are still stepping in. Buy that dip in small tranches and
-// sell the bounce: take profit on a partial rebound, cut on a stop, or exit
-// when the trade goes stale. Everything is a pure function of the hello and
-// batch messages the harness sends: no clock, no environment, no randomness,
-// so the two graded executions produce byte-identical action logs.
+// sell the bounce: take profit on a rebound, cut on a stop or a trailing
+// stop from the peak since entry, or exit when the trade goes stale.
+// Everything is a pure function of the hello and batch messages the harness
+// sends: no clock, no environment, no randomness, so the two graded
+// executions produce byte-identical action logs.
 //
 // Per mint we track trade ticks (slot, marginal price, real SOL, side, size)
 // and an EMA(21) of the price as the mean-reversion reference. Entries need:
-// a 22-50% drawdown from the recent high (1800 slots), price below the EMA,
-// the last trade a buy, at least 3 buys in the last 6 trades with non-negative
-// net flow, and at least 2 SOL of real reserves. Exits: +15% take-profit on
-// liquidation value vs cost, -8% stop-loss, stale after 500 slots, or price
-// back above the EMA with a gain. At most 5 open positions, 2 new entries per
-// batch, 0.15 SOL tranches up to 0.4 SOL per position — small enough to rotate
-// through many distinct mints inside the sprint window.
+// a 30-45% drawdown from the recent high (1800 slots), price bounced 4% off
+// the window low and still below the EMA, the last trade a buy, at least 3
+// buys in the last 6 trades with non-negative net flow, and at least 2 SOL
+// of real reserves. Exits: +20% take-profit on liquidation value vs cost,
+// an 8% trailing stop from the peak since entry, a -10% stop-loss, stale
+// after 600 slots, or price back above the EMA with a gain. At most 5 open
+// positions, 2 new entries per batch, 0.2 SOL tranches up to 0.6 SOL per
+// position — small enough to rotate through many distinct mints inside the
+// sprint window.
 //
 // The hello handshake opens the run, each batch carries one slot of events,
 // and onBatch answers with the orders decided on that slot.
@@ -24,19 +27,21 @@ import { runBot } from "./vendor/makefun-bot.ts";
 import type { Batch, BotState, OrderInput, Pubkey } from "./vendor/makefun-bot.ts";
 
 const EMA_LEN = 21;
-const HIGH_WINDOW = 1800; // slots to look back for the recent high
-const DD_MIN = 0.22; // enter at least 22% below the recent high
-const DD_MAX = 0.5; // ...but not more than 50% (a collapse, not a dip)
+const HIGH_WINDOW = 1800; // slots to look back for the recent high and low
+const DD_MIN = 0.3; // enter at least 30% below the recent high
+const DD_MAX = 0.45; // ...but not more than 45% (a collapse, not a dip)
+const LOW_BOUNCE = 1.04; // ...and only once the price has bounced 4% off the window low
 const FLOW_TRADES = 6;
 const MIN_BUYS = 3;
 const MIN_REAL_SOL = 2_000_000_000n; // 2 SOL of real reserves at decision time
-const TRANCHE = 150_000_000n; // 0.15 SOL per buy
-const MAX_POSITION = 400_000_000n; // 0.4 SOL per mint at most
+const TRANCHE = 200_000_000n; // 0.2 SOL per buy
+const MAX_POSITION = 600_000_000n; // 0.6 SOL per mint at most
 const MIN_BUY = 10_000_000n; // 0.01 SOL: the round-trip minimum
 const ADD_BAND = 0.05; // add a tranche while price stays within 5% of entry
-const TAKE_PROFIT = 0.15;
-const STOP_LOSS = -0.08;
-const MAX_HOLD_SLOTS = 500;
+const TAKE_PROFIT = 0.2;
+const STOP_LOSS = -0.1;
+const TRAILING = 0.92; // sell when the price falls 8% below the peak since entry
+const MAX_HOLD_SLOTS = 600;
 const COOLDOWN_SLOTS = 250;
 const BUY_SLIPPAGE_BPS = 500;
 const SELL_SLIPPAGE_BPS = 3000;
@@ -58,6 +63,7 @@ interface MintBook {
   emaSeeded: boolean;
   entryPrice: number;
   entrySlot: number;
+  peak: number; // highest price since entry (trailing stop reference)
   committed: bigint; // lamports committed to buys on this position
   coolUntil: number;
   exiting: boolean;
@@ -68,7 +74,7 @@ const books = new Map<Pubkey, MintBook>();
 function bookFor(mint: Pubkey): MintBook {
   let b = books.get(mint);
   if (b === undefined) {
-    b = { ticks: [], ema: 0, emaSeeded: false, entryPrice: 0, entrySlot: -1, committed: 0n, coolUntil: -1, exiting: false };
+    b = { ticks: [], ema: 0, emaSeeded: false, entryPrice: 0, entrySlot: -1, peak: 0, committed: 0n, coolUntil: -1, exiting: false };
     books.set(mint, b);
   }
   return b;
@@ -153,12 +159,14 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     const gain = h.cost_lamports > 0n ? Number(value - h.cost_lamports) / Number(h.cost_lamports) : 0;
     const ticks = b.ticks;
     const price = ticks.length > 0 ? ticks[ticks.length - 1]!.price : 0;
+    if (b.entryPrice > 0) b.peak = Math.max(b.peak, price);
     const entrySlot = b.entrySlot < 0 ? slot : b.entrySlot;
     const tp = gain >= TAKE_PROFIT;
     const sl = gain <= STOP_LOSS;
+    const trail = b.peak > 0 && price <= b.peak * TRAILING;
     const stale = slot - entrySlot >= MAX_HOLD_SLOTS;
     const reverted = price >= b.ema && gain > 0.02;
-    if (tp || sl || stale || reverted) {
+    if (tp || sl || trail || stale || reverted) {
       if (pendingMints.has(mint)) continue;
       orders.push({ side: "sell", mint, token_amount: h.token_amount, max_slippage_bps: SELL_SLIPPAGE_BPS });
       b.exiting = true;
@@ -193,16 +201,19 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     if (ticks.length < FLOW_TRADES) continue;
     const last = ticks[ticks.length - 1]!;
     if (last.realSol < MIN_REAL_SOL) continue;
-    // Recent high within the window.
+    // Recent high and low within the window.
     let hi = 0;
+    let lo = Number.POSITIVE_INFINITY;
     for (let i = ticks.length - 1; i >= 0; i--) {
       const t = ticks[i]!;
       if (slot - t.slot > HIGH_WINDOW) break;
       if (t.price > hi) hi = t.price;
+      if (t.price < lo) lo = t.price;
     }
-    if (hi <= 0) continue;
+    if (hi <= 0 || lo === Number.POSITIVE_INFINITY) continue;
     const dd = 1 - last.price / hi;
     if (dd < DD_MIN || dd > DD_MAX) continue;
+    if (last.price < lo * LOW_BOUNCE) continue; // wait for the bounce off the low
     if (last.price > b.ema * 0.99) continue; // must sit below the mean
     // Buyers still stepping in.
     let buys = 0;
@@ -226,6 +237,7 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     orders.push({ side: "buy", mint, quote_lamports: amount, max_slippage_bps: BUY_SLIPPAGE_BPS });
     b.entryPrice = last.price;
     b.entrySlot = slot;
+    b.peak = last.price;
     b.committed = amount;
     b.exiting = false;
     pendingMints.add(mint);
